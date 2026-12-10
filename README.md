@@ -15,7 +15,8 @@ access tokens are minted **in your browser** using your own Twilio API credentia
 - **Client-side token minting** — HS256 JWTs signed with the Web Crypto API
   (async HMAC), following Twilio's access-token format, with a Voice grant.
 - **Outgoing calls** — dial pad (0-9, `*`, `#`, backspace), click-to-dial from
-  contacts and call log, in-call mute / hold (DTMF `*2`) / hang-up.
+  contacts and call log, and in-call mute / hold (DTMF `*2`) / IVR keypad /
+  hang-up controls.
 - **Incoming calls** — the device registers against Twilio's Voice infrastructure
   under your chosen client identity, so the browser rings with accept/reject UI.
 - **Contact book** — localStorage-backed, add/edit/delete, click-to-dial.

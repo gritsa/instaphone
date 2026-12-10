@@ -143,14 +143,15 @@ const state = {
   callTimer: null,
   callStart: null,
   currentCallMeta: null,// { direction, remote, name }
-  holdSupported: true,
   lastMintedToken: null,// kept for debug logging on 20101 (never displayed)
 };
 
 const $ = (id) => document.getElementById(id);
 
 function setStatus(kind, text) {
+  // The status pill was removed from the topbar; no-op when it is absent.
   const pill = $('device-status');
+  if (!pill) return;
   pill.className = `status-pill status-${kind}`;
   $('device-status-text').textContent = text;
 }
@@ -333,12 +334,13 @@ async function startOutgoingCall() {
   try {
     const call = await state.device.connect({ params });
     state.activeCall = call;
+    const name = lookupName(target);
     state.currentCallMeta = {
       direction: 'outgoing',
       remote: target,
-      name: lookupName(target),
+      name,
     };
-    showCallOverlay('Calling…', target);
+    showCallOverlay('Calling…', target, name);
     wireCallEvents(call);
   } catch (err) {
     console.error('Call failed:', err);
@@ -416,22 +418,56 @@ function wireCallEvents(call) {
 }
 
 /* ----- Call overlay UI ----- */
+/* Fullscreen overlays animate in via CSS (keyframes replay when `hidden`
+   flips) and animate out via a transient `closing` class: we wait for the
+   exit animation to finish before actually setting `hidden`. */
+function showOverlayEl(el) {
+  el.classList.remove('closing'); // cancels any pending exit animation
+  el.hidden = false;
+}
+
+function hideOverlayEl(el) {
+  if (el.hidden || el.classList.contains('closing')) return;
+  el.classList.add('closing');
+  let finished = false;
+  const finish = () => {
+    if (finished || !el.classList.contains('closing')) return; // re-shown mid-exit
+    finished = true;
+    el.hidden = true;
+    el.classList.remove('closing');
+  };
+  const onEnd = (e) => {
+    if (e.target !== el) return; // ignore bubbled child animations
+    el.removeEventListener('animationend', onEnd);
+    finish();
+  };
+  el.addEventListener('animationend', onEnd);
+  setTimeout(finish, 300); // fallback if animationend never fires
+}
+
 function setCallState(text) {
   $('call-state-label').textContent = text;
 }
 
-function showCallOverlay(stateText, remote) {
+function showCallOverlay(stateText, remote, name) {
   setCallState(stateText);
-  $('call-remote').textContent = remote;
-  $('call-avatar').textContent = (remote[0] || '?').toUpperCase();
+  const displayName = name && name !== remote ? name : remote;
+  $('call-remote').textContent = displayName;
+  $('call-number').textContent = remote;
+  $('call-number').hidden = displayName === remote;
+  $('call-avatar').textContent = (displayName[0] || '?').toUpperCase();
   $('call-timer').textContent = '00:00';
   $('call-mute').classList.remove('active');
-  $('call-hold').classList.remove('active');
-  $('call-overlay').hidden = false;
+  $('call-keypad-toggle').classList.remove('active');
+  $('call-keypad-toggle').setAttribute('aria-expanded', 'false');
+  $('call-keypad-toggle').title = 'Open keypad';
+  $('call-keypad').hidden = true;
+  $('call-digits-sent').textContent = '';
+  showOverlayEl($('call-overlay'));
 }
 
 function hideCallOverlay() {
-  $('call-overlay').hidden = true;
+  hideOverlayEl($('call-overlay'));
 }
 
 function toggleMute() {
@@ -442,19 +478,26 @@ function toggleMute() {
   $('call-mute').classList.toggle('active', !muted);
 }
 
-async function toggleHold() {
-  if (!state.activeCall) return;
-  if (typeof state.activeCall.sendDigits !== 'function') return;
-  // Voice SDK v2 has no direct hold API; hold is typically triggered via
-  // DTMF to the far end's PBX/TwiML. We send the standard hold digit pair.
+function toggleCallKeypad() {
+  const keypad = $('call-keypad');
+  const willOpen = keypad.hidden;
+  if (willOpen) showOverlayEl(keypad);
+  else hideOverlayEl(keypad);
+  $('call-keypad-toggle').classList.toggle('active', willOpen);
+  $('call-keypad-toggle').setAttribute('aria-expanded', String(willOpen));
+  $('call-keypad-toggle').title = willOpen ? 'Close keypad' : 'Open keypad';
+}
+
+function sendIvrDigit(digit) {
+  if (!state.activeCall || typeof state.activeCall.sendDigits !== 'function') {
+    toast('No active call available for keypad input.', 'error');
+    return;
+  }
   try {
-    state.activeCall.sendDigits('*2');
-    const btn = $('call-hold');
-    const nowOn = !btn.classList.contains('active');
-    btn.classList.toggle('active', nowOn);
-    setCallState(nowOn ? 'On hold' : 'Connected');
+    state.activeCall.sendDigits(digit);
+    $('call-digits-sent').textContent += digit;
   } catch (err) {
-    toast(`Hold failed: ${errText(err)}`, 'error');
+    toast(`Could not send digit: ${errText(err)}`, 'error');
   }
 }
 
@@ -486,12 +529,13 @@ function acceptIncoming() {
   state.pendingIncoming = null;
   hideIncoming();
   state.activeCall = call;
+  const { raw, name } = remoteLabel(call);
   state.currentCallMeta = {
     direction: 'incoming',
-    remote: remoteLabel(call).raw,
-    name: remoteLabel(call).name,
+    remote: raw,
+    name,
   };
-  showCallOverlay('Connecting…', state.currentCallMeta.name || state.currentCallMeta.remote);
+  showCallOverlay('Connecting…', raw, name);
   wireCallEvents(call);
   call.accept();
 }
@@ -534,6 +578,7 @@ function renderContacts() {
       li.querySelector('.dial').addEventListener('click', () => {
         switchTab('dialer');
         $('dial-display').value = c.phone;
+        $('dial-display').dispatchEvent(new Event('input'));
         startOutgoingCall();
       });
       li.querySelector('.edit').addEventListener('click', () => openContactModal(c.id));
@@ -624,6 +669,7 @@ function renderLog() {
     li.querySelector('.dial').addEventListener('click', () => {
       switchTab('dialer');
       $('dial-display').value = entry.remote;
+      $('dial-display').dispatchEvent(new Event('input'));
       startOutgoingCall();
     });
     list.appendChild(li);
@@ -803,24 +849,35 @@ function initTheme() {
 
 /* ### section-init */
 function initDialer() {
+  const display = $('dial-display');
+  const backspace = $('dial-backspace');
+  // The backspace key sits in the dialer's bottom row and only appears
+  // once there is something to delete (matches the iOS dialer reference).
+  const syncBackspace = () => backspace.classList.toggle('show', display.value.length > 0);
   document.querySelectorAll('#keypad .key').forEach((btn) => {
     btn.addEventListener('click', () => {
-      $('dial-display').value += btn.dataset.key;
+      display.value += btn.dataset.key;
+      syncBackspace();
     });
   });
-  $('dial-backspace').addEventListener('click', () => {
-    const v = $('dial-display').value;
-    $('dial-display').value = v.slice(0, -1);
+  backspace.addEventListener('click', () => {
+    display.value = display.value.slice(0, -1);
+    syncBackspace();
   });
+  display.addEventListener('input', syncBackspace);
   $('btn-call').addEventListener('click', startOutgoingCall);
-  $('dial-display').addEventListener('keydown', (e) => {
+  display.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') startOutgoingCall();
   });
 }
 
 function initCallControls() {
   $('call-mute').addEventListener('click', toggleMute);
-  $('call-hold').addEventListener('click', toggleHold);
+  $('call-keypad-toggle').addEventListener('click', toggleCallKeypad);
+  document.querySelectorAll('#call-keypad .in-call-key').forEach((btn) => {
+    btn.addEventListener('click', () => sendIvrDigit(btn.dataset.digit));
+  });
+  $('ivr-hide').addEventListener('click', toggleCallKeypad);
   $('call-hangup').addEventListener('click', hangUp);
   $('incoming-accept').addEventListener('click', acceptIncoming);
   $('incoming-reject').addEventListener('click', rejectIncoming);
@@ -848,7 +905,6 @@ function initDangerZone() {
     );
   });
 
-  $('btn-edit-creds').addEventListener('click', () => switchTab('settings'));
 }
 
 function boot() {
